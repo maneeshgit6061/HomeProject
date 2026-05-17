@@ -1,0 +1,209 @@
+name: Deploy
+
+# Triggered on pushes to main (after CI passes), or manually.
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write   # required for OIDC to AWS
+
+concurrency:
+  group: deploy-prod
+  cancel-in-progress: false
+
+env:
+  AWS_REGION: us-east-1
+  TF_VERSION: 1.9.8
+  NODE_VERSION: "20"
+  PYTHON_VERSION: "3.12"
+
+jobs:
+  # Wait for CI on this same SHA to succeed before deploying.
+  wait-for-ci:
+    name: Wait for CI
+    runs-on: ubuntu-latest
+    if: github.event_name == 'push'
+    steps:
+      - uses: lewagon/wait-on-check-action@v1.3.4
+        with:
+          ref: ${{ github.sha }}
+          check-regexp: "Backend.*|Frontend.*|SAST.*|SCA.*|IaC.*|Secret.*"
+          repo-token: ${{ secrets.GITHUB_TOKEN }}
+          wait-interval: 20
+
+  build-lambda:
+    name: Build Lambda artifact
+    runs-on: ubuntu-latest
+    needs: [wait-for-ci]
+    if: always() && (needs.wait-for-ci.result == 'success' || needs.wait-for-ci.result == 'skipped')
+    outputs:
+      artifact-name: lambda-zip
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+      - name: Package Lambda
+        run: |
+          set -euo pipefail
+          mkdir -p build/lambda
+          pip install --platform manylinux2014_aarch64 \
+            --target build/lambda \
+            --only-binary=:all: \
+            --upgrade \
+            -r backend/requirements.txt
+          cp -r backend/app build/lambda/
+          cd build/lambda
+          # Deterministic zip for reproducible builds
+          find . -exec touch -d "2024-01-01" {} +
+          zip -r9 ../lambda.zip . -X
+      - name: Hash artifact
+        run: sha256sum build/lambda.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: lambda-zip
+          path: build/lambda.zip
+          retention-days: 7
+
+  build-frontend:
+    name: Build frontend artifact
+    runs-on: ubuntu-latest
+    needs: [wait-for-ci]
+    if: always() && (needs.wait-for-ci.result == 'success' || needs.wait-for-ci.result == 'skipped')
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - name: Install
+        working-directory: frontend
+        run: npm ci --no-audit --no-fund
+      - name: Build
+        working-directory: frontend
+        run: npm run build
+      - uses: actions/upload-artifact@v4
+        with:
+          name: frontend-dist
+          path: frontend/dist
+          retention-days: 7
+
+  terraform-plan:
+    name: Terraform plan
+    runs-on: ubuntu-latest
+    needs: [build-lambda]
+    environment: production
+    steps:
+      - uses: actions/checkout@v4
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: lambda-zip
+          path: build
+      - name: Terraform init
+        working-directory: infra
+        run: terraform init
+      - name: Terraform plan
+        working-directory: infra
+        run: terraform plan -input=false -out=tfplan
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tfplan
+          path: infra/tfplan
+          retention-days: 7
+
+  terraform-apply:
+    name: Terraform apply
+    runs-on: ubuntu-latest
+    needs: [terraform-plan, build-lambda, build-frontend]
+    environment: production
+    outputs:
+      cloudfront_id: ${{ steps.tf-out.outputs.cloudfront_id }}
+      frontend_bucket: ${{ steps.tf-out.outputs.frontend_bucket }}
+      lambda_name: ${{ steps.tf-out.outputs.lambda_name }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: lambda-zip
+          path: build
+      - uses: actions/download-artifact@v4
+        with:
+          name: tfplan
+          path: infra
+      - name: Terraform init
+        working-directory: infra
+        run: terraform init
+      - name: Terraform apply
+        working-directory: infra
+        run: terraform apply -input=false -auto-approve tfplan
+      - id: tf-out
+        working-directory: infra
+        run: |
+          echo "cloudfront_id=$(terraform output -raw cloudfront_distribution_id)" >> "$GITHUB_OUTPUT"
+          echo "frontend_bucket=$(terraform output -raw frontend_bucket)" >> "$GITHUB_OUTPUT"
+          echo "lambda_name=$(terraform output -raw lambda_function_name)" >> "$GITHUB_OUTPUT"
+
+  publish-frontend:
+    name: Upload frontend to S3 + invalidate
+    runs-on: ubuntu-latest
+    needs: [terraform-apply, build-frontend]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: frontend-dist
+          path: dist
+      - name: Sync hashed assets (long cache)
+        run: |
+          aws s3 sync dist/ s3://${{ needs.terraform-apply.outputs.frontend_bucket }}/ \
+            --delete \
+            --exclude index.html \
+            --cache-control "public, max-age=31536000, immutable"
+      - name: Upload index.html (no cache)
+        run: |
+          aws s3 cp dist/index.html s3://${{ needs.terraform-apply.outputs.frontend_bucket }}/index.html \
+            --cache-control "no-cache, no-store, must-revalidate"
+      - name: Invalidate CloudFront
+        run: |
+          aws cloudfront create-invalidation \
+            --distribution-id ${{ needs.terraform-apply.outputs.cloudfront_id }} \
+            --paths "/reservation/*" "/index.html"
+
+  smoke-test:
+    name: Post-deploy smoke test
+    runs-on: ubuntu-latest
+    needs: [publish-frontend]
+    steps:
+      - name: Hit /reservation/api/health
+        run: |
+          set -e
+          url="https://maneeshonline.com/reservation/api/health"
+          for i in 1 2 3 4 5; do
+            code=$(curl -s -o /dev/null -w "%{http_code}" "$url" || echo "000")
+            echo "attempt $i → HTTP $code"
+            [ "$code" = "200" ] && exit 0
+            sleep 15
+          done
+          echo "Smoke test failed"; exit 1

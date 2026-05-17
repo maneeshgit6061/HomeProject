@@ -1,0 +1,15 @@
+# Gitleaks configuration — extends defaults and adds project-specific allowlist.
+[extend]
+useDefault = true
+
+[allowlist]
+description = "Allow sample emails and test fixtures"
+regexes = [
+  '''ada@example\.com''',
+  '''grace@example\.com''',
+  '''alan@example\.com''',
+]
+paths = [
+  '''(.*?)\.test\.(jsx?|py)$''',
+  '''backend/tests/.*''',
+]
